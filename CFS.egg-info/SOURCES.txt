@@ -1,0 +1,7 @@
+README.md
+setup.py
+CFS.egg-info/PKG-INFO
+CFS.egg-info/SOURCES.txt
+CFS.egg-info/dependency_links.txt
+CFS.egg-info/requires.txt
+CFS.egg-info/top_level.txt

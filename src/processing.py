@@ -9,10 +9,12 @@ import random
 import sys
 import matplotlib.pyplot as plt
 sys.path.append('../')
+from shapely.geometry import Point
 import settings
-import pykrige.kriging_tools as kt
-from pykrige.ok import OrdinaryKriging
+# import pykrige.kriging_tools as kt
+# from pykrige.ok import OrdinaryKriging
 import glob
+
 
 def read_highway_county():
     highway_zip = "zip:///"+settings.SHAPEFILE_PATH+"/county_highways.zip"
@@ -675,3 +677,301 @@ def summarize_approaches_afdc(approach_dict, scenario):
         combined_results.append(summary_afdc(df,scenario, key))
     combined_results = pd.concat(combined_results)
     return combined_results
+
+
+#### PAREN Imprementation
+
+def read_paren(paren_path = settings.INPUT_PATH[0]):
+    meta_list = []
+    util_list = []
+    for file in glob.glob(paren_path+'/*'):
+        if 'site_meta' in file:
+            meta_df_paren = pd.read_csv(file)
+            meta_df_paren.columns = meta_df_paren.columns.str.lower()
+            meta_list.append(meta_df_paren)
+        if 'revel_meta' in file:
+            print(file)
+            meta_df_revel = pd.read_csv(file)
+            meta_df_revel.columns = meta_df_revel.columns.str.lower()   
+            meta_list.append(meta_df_revel)
+        if 'paren_weekly' in file:
+            weekly_df_paren = pd.read_csv(file) 
+            weekly_df_paren.columns = weekly_df_paren.columns.str.lower()
+            util_list.append(weekly_df_paren)
+        if 'revel_weekly' in file:
+            print(file)
+            weekly_df_revel = pd.read_csv(file)
+            weekly_df_revel.columns = weekly_df_revel.columns.str.lower()   
+            util_list.append(weekly_df_revel)
+    meta_df = pd.concat(meta_list)
+    weekly_df = pd.concat(util_list)
+    return meta_df, weekly_df
+
+
+def read_msa(msa_file_path = settings.MSA_SHAPEFILE):
+    zipfile = "zip://"+msa_file_path
+    msa_gdf = gpd.read_file(zipfile)
+    msa_gdf.columns = msa_gdf.columns.str.lower()
+    return msa_gdf
+
+
+def process_paren(meta_df, weekly_df, area_shape_file, n_weeks = 4):
+    meta_df_active = meta_df[meta_df["status"] == "ACTIVE"]
+    #Combine Dataframes
+    combined_df = meta_df_active.merge(weekly_df, on = ['station_id', 'network'], how = 'left')
+    combined_df["date"] = pd.to_datetime(combined_df["date"])
+    combined_df = combined_df.sort_values(by = "date", ascending = False).dropna(subset=['date'])
+    weekly_df_dates = weekly_df.copy()
+    weekly_df_dates["date"] = pd.to_datetime(weekly_df_dates["date"])
+    non_revel = weekly_df_dates[weekly_df_dates["network"] != "revel"]
+    common_dates = (
+        non_revel
+        .groupby("date")["network"]
+        .nunique()
+    )
+    n_non_revel_networks = non_revel["network"].nunique()
+    valid_dates = common_dates[common_dates == n_non_revel_networks].index
+
+    # Filter Revel rows to valid dates only
+    combined_df = combined_df[
+        (combined_df["network"] != "revel") |
+        (combined_df["date"].isin(valid_dates))
+    ]
+    # idx = combined_df.groupby(["station_id", "network"])["date"].idxmax()
+    # combined_df_latest = combined_df.loc[idx]
+    # combined_df_latest = combined_df_latest[combined_df_latest["date"] >= '2025-10-01']
+    max_date = combined_df['date'].max()
+    min_date = combined_df['date'].max() - pd.DateOffset(weeks = (n_weeks-1))
+    combined_df_latest = combined_df[combined_df["date"]>= min_date]
+    #Merge to MSA
+    # Assuming combined_df_latest has columns 'lon' and 'lat'
+    combined_df_latest["geometry"] = combined_df_latest.apply(
+    lambda row: Point(row["lon"], row["lat"]),
+    axis=1)
+    combined_gdf = gpd.GeoDataFrame(
+    combined_df_latest,
+    geometry="geometry",
+    crs="EPSG:4326")
+
+    # Merge to shapefile and assign Areas
+    combined_gdf = combined_gdf.to_crs("EPSG:4326")
+    area_shape_file = area_shape_file.to_crs("EPSG:4326")
+    combined_gdf_area = gpd.sjoin(combined_gdf, area_shape_file,how = 'left', predicate = 'within').drop(columns=["index_left", "index_right"], errors="ignore")
+    combined_gdf_area.rename(columns = {"name": "region"})
+    combined_gdf_area = combined_gdf_area[combined_gdf_area["region"] != '0']
+    return combined_gdf_area
+
+
+def find_nearest(processed_gdf, meta_df):
+    meta_df_active = meta_df[meta_df['status'] == "ACTIVE"]
+    meta_df_active["geometry"] = meta_df_active.apply(
+    lambda row: Point(row["lon"], row["lat"]),
+    axis=1)
+
+    meta_gdf = gpd.GeoDataFrame(
+    meta_df_active,
+    geometry="geometry",
+    crs="EPSG:4326")
+
+
+def count_sites_and_stalls(processed_gdf, meta_df):
+    # ---- Filter to active sites
+    meta_active = meta_df[meta_df["status"] == "ACTIVE"].copy()
+    meta_active["geometry"] = meta_active.apply(
+        lambda row: Point(row["lon"], row["lat"]), axis=1
+    )
+    meta_gdf = gpd.GeoDataFrame(meta_active, geometry="geometry", crs="EPSG:4326")
+
+    # ---- Ensure processed_gdf has geometry
+    if processed_gdf.geometry.name != "geometry":
+        processed_gdf["geometry"] = processed_gdf.apply(
+            lambda row: Point(row["lon"], row["lat"]), axis=1
+        )
+    if processed_gdf.crs is None:
+        processed_gdf = processed_gdf.set_crs("EPSG:4326")
+
+    # ---- Reproject to metric CRS
+    processed_proj = processed_gdf.to_crs("EPSG:3857")
+    meta_proj = meta_gdf.to_crs("EPSG:3857")
+
+    # ---- Convert d_max miles → meters
+    d_max_m = settings.d_max * 1609.34
+
+    # ---- Spatial index for fast search
+    sindex = meta_proj.sindex
+
+    nearby_counts = []
+    nearby_stalls = []
+    nearby_ids = []
+
+    for geom in processed_proj.geometry:
+        # Bounding box candidates
+        candidate_idx = list(sindex.intersection(geom.buffer(d_max_m).bounds))
+        candidates = meta_proj.iloc[candidate_idx]
+
+        # True distance filter
+        within = candidates[(candidates.distance(geom) <= d_max_m)&(candidates["geometry"]!= geom)]
+
+        # Count sites
+        nearby_counts.append(len(within))
+
+        nearby_ids.append(within.station_id.unique())
+
+        # Sum stalls
+        if len(within) > 0:
+            nearby_stalls.append(within["num_stalls"].sum())
+        else:
+            nearby_stalls.append(0)
+
+    processed_gdf["nearby_active_sites"] = nearby_counts
+
+    processed_gdf["nearby_stalls"] = nearby_stalls
+
+    processed_gdf["nearby_site_ids"] = nearby_ids
+
+
+    
+
+    return processed_gdf
+
+
+
+def haversine_miles(lat1, lon1, lat2, lon2):
+    R = 3958.8  # Earth radius in miles
+    lat1, lon1, lat2, lon2 = map(np.radians, [lat1, lon1, lat2, lon2])
+    dlat = lat2 - lat1
+    dlon = lon2 - lon1
+    a = np.sin(dlat/2)**2 + np.cos(lat1) * np.cos(lat2) * np.sin(dlon/2)**2
+    return 2 * R * np.arcsin(np.sqrt(a))
+
+
+def group_to_sites(df):    
+    df_grouped = df.groupby(['station_id', 'network', 'subnetwork', 'street', 'city', 'state', 'zip',
+       'region', 'country', 'lat', 'lon', 'timezone', 'num_chargers',
+       'charger_power', 'num_stalls', 'status', 'open_date', 'last_updated',
+       'program', 'combo_plugs', 'nacs_plugs','chademo_plugs', 'nearby_active_sites', 'nearby_stalls']).agg(
+           {
+               "utilization": "mean",
+               "health_score": "mean",
+               "inferred_avg_dt_charger": "mean",
+               "ssd": "mean",
+               "sessions_total":"mean",
+               "charge_total":'mean',
+               "date":"nunique",
+               'nearby_site_ids':'first',
+           }
+       ).reset_index()
+    
+
+    for i, r in df_grouped.iterrows():
+        station_id = r["station_id"]
+        ids_nearby = r["nearby_site_ids"]
+        stalls_nearby =  r["nearby_stalls"]
+        origin = (r["lat"], r["lon"])
+
+        df_temp = df_grouped[df_grouped["station_id"].isin(ids_nearby)]
+        if len(df_temp)> 0 :
+            utilization_avg = df_temp["utilization"].mean()
+            ssd_avg = df_temp["ssd"].mean()
+            session_avg = df_temp["sessions_total"].mean()
+
+            free_stall_days =  ((1-df_temp["utilization"])*df_temp["num_stalls"])/ stalls_nearby
+            weighted_utilization = df_temp["utilization"]*df_temp["num_stalls"]
+
+            df_grouped.loc[df_grouped['station_id'] == station_id, 'neaby_avg_utilization'] = utilization_avg
+            df_grouped.loc[df_grouped['station_id'] == station_id, 'neaby_avg_ssd'] = ssd_avg
+            df_grouped.loc[df_grouped['station_id'] == station_id, 'neaby_avg_sessions'] = session_avg
+
+
+            distances = haversine_miles(
+            r["lat"], r["lon"],
+            df_temp["lat"].values,
+            df_temp["lon"].values)
+
+            weights = df_temp["num_stalls"].values
+
+            
+
+
+            df_grouped.loc[i, "avg_distance_to_nearby_mi"] = distances.mean()
+            df_grouped.loc[i, "nearest_distance_mi"] = distances.min()
+
+            df_grouped.loc[i, "avg_distance_to_nearby_mi_weighted"] = np.average(
+            distances,
+            weights=weights)
+
+            df_grouped.loc[i, "free_stall_days_weighted"] = np.average(
+            free_stall_days,
+            weights=distances)
+
+
+            ##### Add average distance!!
+
+    df_grouped['utilization_norm'] = df_grouped.apply(
+    lambda x: 1 if (df_grouped[df_grouped["region"] == x["region"]]["utilization"].max() - df_grouped[df_grouped["region"] == x["region"]]["utilization"].min()) == 0
+    else (x["utilization"] - df_grouped[df_grouped["region"] == x["region"]]["utilization"].min()) / (df_grouped[df_grouped["region"] == x["region"]]["utilization"].max() - df_grouped[df_grouped["region"] == x["region"]]["utilization"].min()),
+    axis=1
+    ).fillna(1)
+
+    df_grouped['sessions_norm'] = df_grouped.apply(
+    lambda x: 1 if (df_grouped[df_grouped["region"] == x["region"]]["sessions_total"].max() - df_grouped[df_grouped["region"] == x["region"]]["sessions_total"].min()) == 0
+    else (x["sessions_total"] - df_grouped[df_grouped["region"] == x["region"]]["sessions_total"].min()) / (df_grouped[df_grouped["region"] == x["region"]]["sessions_total"].max() - df_grouped[df_grouped["region"] == x["region"]]["sessions_total"].min()),
+    axis=1
+    ).fillna(1)
+
+    df_grouped['neaby_avg_utilization_norm'] = df_grouped.apply(
+    lambda x: 1 if (df_grouped[df_grouped["region"] == x["region"]]["neaby_avg_utilization"].max() - df_grouped[df_grouped["region"] == x["region"]]["neaby_avg_utilization"].min()) == 0
+    else (x["neaby_avg_utilization"] - df_grouped[df_grouped["region"] == x["region"]]["neaby_avg_utilization"].min()) / (df_grouped[df_grouped["region"] == x["region"]]["neaby_avg_utilization"].max() - df_grouped[df_grouped["region"] == x["region"]]["neaby_avg_utilization"].min()),
+    axis=1
+    ).fillna(1)
+
+
+    df_grouped['neaby_avg_ssd_norm'] = df_grouped.apply(
+    lambda x: 1 if (df_grouped[df_grouped["region"] == x["region"]]["neaby_avg_ssd"].max() - df_grouped[df_grouped["region"] == x["region"]]["neaby_avg_ssd"].min()) == 0
+    else (x["neaby_avg_ssd"] - df_grouped[df_grouped["region"] == x["region"]]["neaby_avg_ssd"].min()) / (df_grouped[df_grouped["region"] == x["region"]]["neaby_avg_ssd"].max() - df_grouped[df_grouped["region"] == x["region"]]["neaby_avg_ssd"].min()),
+    axis=1
+    ).fillna(1)
+
+
+    df_grouped['neaby_avg_sessions_norm'] = df_grouped.apply(
+    lambda x: 1 if (df_grouped[df_grouped["region"] == x["region"]]["neaby_avg_sessions"].max() - df_grouped[df_grouped["region"] == x["region"]]["neaby_avg_sessions"].min()) == 0
+    else (x["neaby_avg_sessions"] - df_grouped[df_grouped["region"] == x["region"]]["neaby_avg_sessions"].min()) / (df_grouped[df_grouped["region"] == x["region"]]["neaby_avg_sessions"].max() - df_grouped[df_grouped["region"] == x["region"]]["neaby_avg_sessions"].min()),
+    axis=1
+    ).fillna(1)
+
+    df_grouped['nearby_stalls_norm'] = df_grouped.apply(
+    lambda x: 1 if (df_grouped[df_grouped["region"] == x["region"]]["nearby_stalls"].max() - df_grouped[df_grouped["region"] == x["region"]]["nearby_stalls"].min()) == 0
+    else (x["nearby_stalls"] - df_grouped[df_grouped["region"] == x["region"]]["nearby_stalls"].min()) / (df_grouped[df_grouped["region"] == x["region"]]["nearby_stalls"].max() - df_grouped[df_grouped["region"] == x["region"]]["nearby_stalls"].min()),
+    axis=1
+    ).fillna(1)
+
+    df_grouped['free_stall_days_weighted_norm'] = df_grouped.apply(
+    lambda x: 1 if (df_grouped[df_grouped["region"] == x["region"]]["free_stall_days_weighted"].max() - df_grouped[df_grouped["region"] == x["region"]]["free_stall_days_weighted"].min()) == 0
+    else (x["free_stall_days_weighted"] - df_grouped[df_grouped["region"] == x["region"]]["free_stall_days_weighted"].min()) / (df_grouped[df_grouped["region"] == x["region"]]["free_stall_days_weighted"].max() - df_grouped[df_grouped["region"] == x["region"]]["free_stall_days_weighted"].min()),
+    axis=1
+    ).fillna(1)
+
+
+
+    for col in [
+    "avg_distance_to_nearby_mi",
+    "avg_distance_to_nearby_mi_weighted",
+    "nearest_distance_mi",]:
+        df_grouped[f"{col}_norm"] = (
+            df_grouped[col]
+            .clip(upper=settings.d_max)
+            / settings.d_max
+        ).fillna(1)
+
+
+    # Calculate CFS
+    df_grouped['CFS'] = settings.w_1*df_grouped["sessions_norm"] + settings.w_2*(1-df_grouped["nearby_stalls_norm"]) + settings.w_3 * df_grouped["avg_distance_to_nearby_mi_weighted_norm"]
+
+    df_grouped['CFS_w_remaining_capacity'] = settings.w_1*df_grouped["sessions_norm"] + settings.w_2*(1-df_grouped["nearby_stalls_norm"]) + settings.w_3 * df_grouped["avg_distance_to_nearby_mi_weighted_norm"]
+    
+
+
+    return df_grouped
+
+
+
